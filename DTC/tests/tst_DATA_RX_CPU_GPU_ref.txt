@@ -1,0 +1,131 @@
+#include <cstdio>
+#include <vector>
+#include <cuda_runtime.h>
+
+#include "spDefines.h"
+#include "spTypedef.h"
+#include "spGlobals.h"           // antennaConfig, SP_TARGET_* arrays
+#include "target_synthesizer.h"  // synthesize_targets(...), RadarMode
+
+#define C_LIGHT 299792458.0
+
+static inline double dist3(const Coordinates& a, const Coordinates& b){
+    double dx=a.x-b.x, dy=a.y-b.y, dz=a.z-b.z;
+    return std::sqrt(dx*dx+dy*dy+dz*dz);
+}
+
+// Build tone table from your defines (GHz -> Hz):
+static inline void build_freqs(std::vector<double>& F){
+    F.resize(SP_FREQ_STEP_COUNT);
+    const double f0 = (double)SP_FREQ_START_GHZ * 1e9;
+    const double df = (double)SP_FREQ_STEP_SIZE_GHZ * 1e9;
+    for (int k=0;k<SP_FREQ_STEP_COUNT;++k) F[k] = f0 + df*k;
+}
+
+// One CPU sample for (tx,rx,k) with unit amplitude:
+static float2 cpu_one_sample(
+    int tx,int rx,int k,
+    const std::vector<Coordinates>& targets,
+    const std::vector<double>& F)
+{
+    const auto& T = antennaConfig.tx[tx];
+    const auto& R = antennaConfig.rx[rx];
+    double re=0.0, im=0.0;
+    const double fk = F[k];
+    for (auto p : targets){
+        double tau = (dist3(p,T)+dist3(p,R))/C_LIGHT;
+        double ph  = -2.0*M_PI*fk*tau;       // sign must match your kernel
+        re += std::cos(ph);
+        im += std::sin(ph);
+    }
+    return float2{(float)re,(float)im};
+}
+
+
+static inline size_t idx3(int tx,int rx,int k,int NRX,int NF){
+    return (size_t(tx)*NRX + rx)*NF + k;  // k-fastest, then rx, then tx
+}
+
+static void print_targets_polar(const char* tag,
+                                int n, const float* R, const float* AZ, const float* EL) {
+    printf("%s\n", tag);
+    for (int i = 0; i < n; ++i) {
+        printf("  tgt[%d]: range=%.3f m  az=%.2f°  el=%.2f°\n", i, R[i], AZ[i], EL[i]);
+    }
+}
+
+static void print_targets_cartesian(const char* tag,
+                                    int n, const float* R, const float* AZ, const float* EL) {
+    printf("%s\n", tag);
+    for (int i = 0; i < n; ++i) {
+        const float az  = AZ[i] * (float)M_PI / 180.0f;
+        const float el  = EL[i] * (float)M_PI / 180.0f;
+        const float x = R[i] * cosf(az) * cosf(el);
+        const float y = R[i] * sinf(az) * cosf(el);
+        const float z = R[i] * sinf(el);
+        printf("  tgt[%d] (x,y,z) = (%.3f, %.3f, %.3f) m\n", i, x, y, z);
+    }
+}
+
+
+
+int main() {
+    const int NTX = antennaConfig.numTx;
+    const int NRX = antennaConfig.numRx;
+    const int NF  = SP_FREQ_STEP_COUNT;
+    const size_t N = (size_t)NTX * NRX * NF;
+
+    std::vector<float2> IQ(N);
+	std::vector<double> F; build_freqs(F);
+
+	printf("AntennaConfig: numTx=%d numRx=%d\n", antennaConfig.numTx, antennaConfig.numRx);
+	for (int t=0; t<antennaConfig.numTx; ++t)
+		printf("  Tx[%d]=(%.3f, %.3f, %.3f)\n", t, antennaConfig.tx[t].x, antennaConfig.tx[t].y, antennaConfig.tx[t].z);
+	for (int r=0; r<antennaConfig.numRx; ++r)
+		printf("  Rx[%d]=(%.3f, %.3f, %.3f)\n", r, antennaConfig.rx[r].x, antennaConfig.rx[r].y, antennaConfig.rx[r].z);
+
+// NORMAL MODE: FOR TARGET INPUT
+	int TGT_IN = 1 ;
+	float range_m[TGT_IN]   = {3.5f};  
+    float az_deg[TGT_IN]    = {-10.0f};   
+    float el_deg[TGT_IN]    = {0.0f}; 
+	
+	print_targets_polar("Normal Mode - single target (polar)", TGT_IN, range_m, az_deg, el_deg);
+	print_targets_cartesian("Normal Mode - single target (cartesian)", TGT_IN, range_m, az_deg, el_deg);
+						
+    uint16_t rc = synthesize_targets(IQ.data(), TGT_IN, range_m, az_deg, el_deg,/*frame_idx=*/0, MODE_NORMAL);
+    if (rc != SP_SUCCESS) {
+        std::printf("synthesize_targets failed: %u\n", rc);
+        return 1;
+    }
+	printf("IQ @ mid-tone for single target\n");
+	for (int rx=0; rx < NRX; ++rx) {
+	  int k = NF/2;  // mid tone
+	  auto s = IQ[idx3(tx,rx,k,NRX,NF)];
+	  printf("[tx=%d rx=%d k=%d] re=%g im=%g |mag|=%g \n", tx, rx, k, s.x, s.y, hypot(s.x, s.y));
+	}
+	std::vector<Coordinates> tgts(1);
+	{   // e.g., single target case
+		float r = range_m, az = az_deg*M_PI/180.0f, el = el_deg*M_PI/180.0f;
+		tgts[0] = { r*std::cos(az)*std::cos(el),
+					r*std::sin(az)*std::cos(el),
+					r*std::sin(el) };
+	}
+
+	double max_abs_err = 0.0, max_rel_err = 0.0;
+	for (int tx=0; tx<antennaConfig.numTx; ++tx){
+	  for (int rx=0; rx<antennaConfig.numRx; ++rx){
+		for (int k : {0, SP_FREQ_STEP_COUNT/4, SP_FREQ_STEP_COUNT/2, 3*SP_FREQ_STEP_COUNT/4, SP_FREQ_STEP_COUNT-1}){
+		  size_t idx = ((size_t)tx*antennaConfig.numRx + rx)*SP_FREQ_STEP_COUNT + k;
+		  float2 g = IQ[idx];
+		  float2 c = cpu_one_sample(tx,rx,k,tgts,F);
+		  double er = std::hypot((double)g.x-c.x,(double)g.y-c.y);
+		  double mg = std::hypot((double)g.x,(double)g.y);
+		  max_abs_err = std::max(max_abs_err, er);
+		  if (mg>1e-6) max_rel_err = std::max(max_rel_err, er/mg);
+		}
+	  }
+	}
+	printf("CPU vs GPU: max_abs_err=%.3e  max_rel_err=%.3e\n", max_abs_err, max_rel_err);
+    return 0;
+}

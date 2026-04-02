@@ -1,0 +1,390 @@
+/*****************************************************************************
+**+------------------------------------------------------------------------+**
+**|                                                                        |**
+**|                Copyright 2025 Mistral Solutions Pvt Ltd.               |**
+**|                          ALL RIGHTS RESERVED.                          |**
+**|                                                                        |**
+**| This software is protected by copyright law, international agreement   |**
+**| and other intellectual property rights. This software may be used only |**
+**| in accordance with the terms of such license and with the inclusion of |**
+**| the above copyright notice.                                            |**
+**|                                                                        |**
+**| This software or any other copies thereof are not be provided or       |**
+**| otherwise made available to any other person. No title to and/or       |**
+**| ownership of the software is hereby transferred.                       |**
+**|                                                                        |**
+**+------------------------------------------------------------------------+**
+*****************************************************************************/
+
+/* 
+Notes :
+	
+	Allocate memory required for signal processing operation
+	
+	Waits for semaphores, runs appropriate mode specific API calls
+
+	Uses pthread_mutex to fetch config updates atomically
+
+	Uses send_to_display() to pass data to GUI (Core 1) 
+	
+	NORMAL mode: get data from core5 (SP_API_COMPUTE_MAGNITUDE → SP_API_GLOBAL_THRESHOLDING → SP_API_MOV_AVG_FILTER), then copies the Moving avg images to host buffers and forwards them to the display path. 
+	DOPPLER mode: keeps a doppler_frame_id, pushes each frame’s thresholded magnitude and complex BP IQ into Doppler ring buffers, and when NUM_DOPPLER_FRAMES is reached, runs run_doppler_api(). 
+
+	spCore consumes input frames by waiting on shared_rx_buffer.sem_data_ready, then posts sem_Rx_next after finishing a frame. 
+ */
+ 
+#include <string.h>
+#include <stdio.h>
+#include <unistd.h>
+#include <time.h>
+#include <errno.h>
+
+#include "spCore.h"
+#include "mainError.h"
+#include "mainDebugMsg.h"
+#include "rcpError.h"
+#include "mainExtern.h" // added for radar config
+
+#include "spAPI.h"
+#include "DR_API.h" 
+#include "spGlobals.h"
+#include "spDefines.h"
+#include "spTypedef.h"
+#include "spError.h"
+//#include "core1_processor.h" 
+#include "core5_processor.h"
+
+#include "VideoStreamer_API.h" 
+#include <cuda_runtime.h>
+#include "dataLog.h"
+
+//#define SP_DEBUG_VERBOSE
+//#define MAIN_DBG_STATUS_PRINT
+#define save_interim_outputs
+/*
+ *====================
+ * Global variables
+ *====================
+ */
+float d_thresh_out = 0.0f;
+float *d_input_mag_frames = NULL;  
+uint16_t gu32RCPOpStatus = 0; // in mainExtern.h
+static int doppler_frame_id = 0;
+	
+#define CHECK_SP_API_STATUS(Status, msg, err_code) \
+    if ((Status) != SP_SUCCESS) { \
+        MAIN_PRINT_DBG_MSG(msg " failed: 0x%x\n", Status);\
+        return err_code; \
+    }
+#ifndef UNUSED
+#define UNUSED(x) (void)(x)
+#endif
+/*
+ *=========================
+ * Function implementations
+ *=========================
+ */
+
+uint16_t Actual_img_gen(StreamerHandle hStream){
+	
+	CHECK_SP_API_STATUS(SP_API_COMPUTE_MAGNITUDE(), "Back Projection Magnitude", SP_ERR_BACKPROJECTION_FAILED);
+	#ifdef save_interim_outputs
+		static const size_t bpMagDataSize = SP_GRID_SIZE * sizeof(float);
+		float *h_bpMagData = (float*)malloc(bpMagDataSize);
+		cudaMemcpy(h_bpMagData, d_BP_MagData, bpMagDataSize, cudaMemcpyDeviceToHost); 
+		if (g_view == VIEW_BP) vs_update_frame(hStream, h_bpMagData);		
+		//saveImage("/home/orin/codes/SAR2D/RC_Ver2d/test/BP_Img", h_bpMagData, SP_GRID_PIXELS_X, SP_GRID_PIXELS_Y,1);
+		free(h_bpMagData);
+	#endif
+
+	CHECK_SP_API_STATUS(SP_API_GLOBAL_THRESHOLDING(&d_thresh_out), "Global Thresholding",SP_ERR_THRESHOLDING_FAILED);
+	
+	#ifdef save_interim_outputs
+		float *h_Thresholded_Image = (float*)malloc(bpMagDataSize);
+		cudaMemcpy(h_Thresholded_Image, d_Thresholded_Image, bpMagDataSize, cudaMemcpyDeviceToHost);  
+		if (g_view == VIEW_GLOBAL && config.mode == MODE_NORMAL) vs_update_frame(hStream, h_Thresholded_Image);
+		//saveImage("/home/orin/codes/SAR2D/RC_Ver2d/test/Gloabl_Img", h_Thresholded_Image, SP_GRID_PIXELS_X, SP_GRID_PIXELS_Y,1);
+		free(h_Thresholded_Image);
+	#endif
+	
+    CHECK_SP_API_STATUS(SP_API_MOV_AVG_FILTER(), "Moving Average",SP_ERR_MOV_AVG_FAILED);
+	
+	#ifdef save_interim_outputs
+		float *h_moving_avg_Img = (float*)malloc(bpMagDataSize);
+		cudaMemcpy(h_moving_avg_Img, d_Thresholded_Image, bpMagDataSize, cudaMemcpyDeviceToHost);  
+		if (g_view == VIEW_MOVAVG && config.mode == MODE_NORMAL) vs_update_frame(hStream, h_moving_avg_Img);
+		//saveImage("/home/orin/codes/SAR2D/RC_Ver2d/test/Moving_avg_Img", h_moving_avg_Img, SP_GRID_PIXELS_X, SP_GRID_PIXELS_Y,1);
+		free(h_moving_avg_Img);
+	#endif
+	
+	return SP_SUCCESS;
+}
+/* wait_sem_or_terminate : Wait on a semaphore but wake periodically to check SP_TERMINATE_FLAG.
+   Returns 0 on semaphore acquired,
+      1 if terminate requested,
+     -1 on other error (prints perror).
+*/
+
+
+static int wait_sem_or_terminate(sem_t *sem, volatile int *term_flag, int timeout_ms)
+{
+    while (1) {
+        if (*term_flag) return 1;
+
+        struct timespec ts;
+        if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+            perror("clock_gettime");
+            return -1;
+        }
+        long nsec = ts.tv_nsec + (long)timeout_ms * 1000000L;
+        ts.tv_sec  += nsec / 1000000000L;
+        ts.tv_nsec  = nsec % 1000000000L;
+
+        if (sem_timedwait(sem, &ts) == 0) return 0;
+        if (errno == ETIMEDOUT || errno == EINTR) {
+            // loop again so we can re-check *term_flag
+            continue;
+        }
+        perror("sem_timedwait");
+        return -1;
+    }
+}
+
+// Mode-specific API calls :
+uint16_t process_mode(RadarMode mode) {
+    uint16_t Status = SP_SUCCESS;
+	switch (mode) {
+        case MODE_NORMAL:
+			Status = Actual_img_gen(videoStreamerHandle);
+			if (Status != SP_SUCCESS) return Status;
+            Status = Normal_API(videoStreamerHandle); // BACKGROUND SUBTRACTION, GLOBAL & MOVING AVG
+			if (Status != SP_SUCCESS) return Status;
+			MAIN_PRINT_DBG_MSG("Normal Mode - SUCCESS \n ");
+            return Status;
+			
+        case MODE_TRACKING:		
+           // Tracking_API(); // NOT YET DONE.. FIRST CALL NORMAL_MODE_API THEN TGT_LABEL TO REST OF TRACK LOOP
+            MAIN_PRINT_DBG_MSG("[SP] Tracking mode logic\n");
+			return Status;
+			
+        case MODE_DOPPLER:					
+			MAIN_PRINT_DBG_MSG("Received frame %d from Core5\n", doppler_frame_id);
+			// NUM_PATCH_FRAMES is for pixel extraction
+			if (doppler_frame_id < NUM_PATCH_FRAMES) {
+				if (Actual_img_gen(videoStreamerHandle) != SP_SUCCESS) return SP_FAILURE;
+
+				cudaMemcpy(d_input_mag_frames + doppler_frame_id * SP_GRID_SIZE, d_Thresholded_Image, SP_GRID_SIZE * sizeof(float), cudaMemcpyDeviceToDevice);
+				
+				cudaCheckErrors("cudaMemcpy for d_input_mag_frames", SP_ERR_DOPPLER_COPY);
+				
+			} 
+					
+			// Store d_BP_IQ_Data into d_Doppler_Frame_Buffer
+			cudaMemcpy(d_Doppler_Frame_Buffer + doppler_frame_id * SP_GRID_PIXELS_X * SP_GRID_PIXELS_Y, d_BP_IQ_Data ,SP_GRID_SIZE * sizeof(cufftComplex), cudaMemcpyDeviceToDevice);
+			
+			cudaCheckErrors("cudaMemcpy for d_Doppler_Frame_Buffer", SP_ERR_DOPPLER_COPY);
+
+			doppler_frame_id++;
+			
+			if (doppler_frame_id >= NUM_DOPPLER_FRAMES) {
+				
+				doppler_frame_id = 0;
+				int valid_pixel_cnt = 0;
+				Status = run_doppler_api(&valid_pixel_cnt, videoStreamerHandle);
+				if (Status != SP_SUCCESS) {
+					printf("[SP] Doppler API failed: error %d\n", Status);
+					MAIN_PRINT_DBG_MSG("[SP] Doppler API failed \n");
+					return Status;  
+				}
+				/* // to check Doppler FFT output
+				#ifdef save_interim_outputs
+					static const size_t DR_MagDataSize = DR_MAX_VALID_PIXELS * NUM_DOPPLER_FRAMES * sizeof(cufftComplex);
+					float *h_doppler_output = (float*)malloc(DR_MagDataSize);
+					cudaMemcpy(h_doppler_output, d_doppler_output, DR_MagDataSize, cudaMemcpyDeviceToHost);
+					saveImage("/home/orin/codes/SAR2D/RC_Ver2d/test/DR/DR_FFT_Img", h_doppler_output, SP_GRID_PIXELS_X, SP_GRID_PIXELS_Y,1);
+					free(h_doppler_output);
+				#endif*/
+				
+				/* to check extracted patch for doppler processing
+				#ifdef save_interim_outputs
+					size_t N = (size_t)SP_GRID_PIXELS_X * SP_GRID_PIXELS_Y;
+					uint8_t *h_mask_u8 = (uint8_t*)malloc(N);
+					float *h_mask_f = (float*)malloc(N * sizeof(float));
+					
+					cudaMemcpy(h_mask_u8, d_patch_mask, N * sizeof(uint8_t), cudaMemcpyDeviceToHost);
+					for (size_t i = 0; i < N; ++i) {
+						h_mask_f[i] = h_mask_u8[i] ? 1.0f : 0.0f;  
+					}
+					saveImage("/home/orin/codes/SAR2D/RC_Ver2d/test/DR/DR_patch", h_mask_f, SP_GRID_PIXELS_X, SP_GRID_PIXELS_Y,1);
+					
+					// to get one valid pixel location
+					int x_pixel_pox = -1, y_pixel_pox = -1;
+					for (int y = 0; y < SP_GRID_PIXELS_Y && y_pixel_pox < 0; ++y) {
+						for (int x = 0; x < SP_GRID_PIXELS_X; ++x) {
+							if (h_mask_f[y * SP_GRID_PIXELS_X + x] != 0) {
+								x_pixel_pox = x;
+								y_pixel_pox = y;
+								break;
+							}
+						}
+					}
+					// to print valid pixel x & y location
+					if (x_pixel_pox >= 0 && y_pixel_pox >= 0) {
+						
+						//printf("[doppler] Found valid pixel at (%d,%d)\n", x_pixel_pox, y_pixel_pox);
+					} else {
+						//printf("[doppler] No valid pixels in mask!\n");
+					}
+					free(h_mask_f);
+					free(h_mask_u8);
+				#endif*/
+				
+				// Image_data = Doppler_Data // Doppler_Data is not declared anywhere;
+				/* TODO: point Image_data to your final image buffer (host or device) */
+				// Doppler_Data is a pointer holding the final Doppler image.. need to decide yet
+				
+				MAIN_PRINT_DBG_MSG("[SP] Doppler Processing Completed \n");
+			}
+			return Status;
+			
+        case MODE_STANDBY:
+            MAIN_PRINT_DBG_MSG("Standby Mode \n");
+			return SP_SUCCESS;
+			
+		default:
+            return SP_ERR_INVALID_MODE;
+    }
+}
+
+/* UNCOMMENT LATER
+void send_to_display(float *image_data, RadarMode mode) {// NEED TO MODIFY
+	//pointer sharing logic
+	if (mode == MODE_DOPPLER) {
+	//render_overlay_and_display(image_data, mode); // pass pointer directly
+	} 
+	else if (mode == MODE_NORMAL) {
+	// pass doppler mode output data pointer which is on device to core 1	
+	} 
+	else if (mode == MODE_TRACKING) {
+	// pass tracker mode output data pointer which is on device to core 1	
+	}	
+}
+ */		
+// MainCore loop
+void *spCore_Task(void *arg) {
+	(void)arg;
+	int Status = SP_SUCCESS;
+	static int standby_logged = 0; // to ensure STANDBY_MODE message is printed only once  
+
+	RadarMode current_mode = config.mode; 
+    RadarRange current_range = config.range; 
+	RadarMode prev_mode = config.mode;
+
+    while (!SP_TERMINATE_FLAG) {
+		
+        pthread_mutex_lock(&config_mutex);
+        if (config.updated) { 
+            current_mode = config.mode;
+            current_range = config.range;
+            config.updated = 0; // CLEARING ONCE UPDATED
+            printf("[SP] Mode Updated from HMI : Mode = %d, Range = %d\n", current_mode, current_range);
+        }
+        pthread_mutex_unlock(&config_mutex); 
+		
+		if (current_mode != prev_mode && current_mode == MODE_DOPPLER) {
+			doppler_frame_id = 0; // reset when entering doppler newly
+		}
+		prev_mode = current_mode; 
+        // Run SP only if standby is not selected
+        if (current_mode != MODE_STANDBY) {
+			standby_logged = 0;
+		
+			if (SP_TERMINATE_FLAG) {
+				return NULL;
+			}
+			
+			// Fetch input buffer from Core5
+			/* while (sem_wait(&shared_rx_buffer.sem_data_ready) == -1) {
+				if (errno == EINTR) {
+					if (SP_TERMINATE_FLAG) break;
+					continue; 
+				}
+				break;
+			}
+			if (SP_TERMINATE_FLAG) break; */
+			//sem_wait(&shared_rx_buffer.sem_data_ready);
+			int wr = wait_sem_or_terminate(&shared_rx_buffer.sem_data_ready,
+                                       &SP_TERMINATE_FLAG, 200);
+			if (wr != 0) break;       // terminate or error		
+
+			#ifdef IQ_DATA_DEBUG
+			{
+				// printing mid freq, 1st Tx & 7 Rx data to console
+				const int NRX = antennaConfig.numRx ;
+				const int tx = 0, k = SP_FREQ_STEP_COUNT/2;
+				size_t plane = (size_t)NRX * SP_FREQ_STEP_COUNT;
+				// Copy only tx=0 plane (first plane) from d_IQRecvData (float2 array)
+				float *tmp = (float*)malloc(plane * 2 * sizeof(float));
+				cudaMemcpy(tmp, d_IQRecvData, plane * 2 * sizeof(float), cudaMemcpyDeviceToHost);
+				for (int rx=0; rx<NRX; ++rx) {
+					size_t idx = ((size_t)tx*NRX + rx)*SP_FREQ_STEP_COUNT + k;
+					float re = tmp[2*idx+0], im = tmp[2*idx+1];
+					printf("[spCore/IQ] tx=%d rx=%d k=%d re=% .6g im=% .6g |mag|=% .6g\n",
+						   tx, rx, k, re, im, hypotf(re, im));
+				}
+				free(tmp);
+			}
+			#endif
+			
+			Status = SP_API_FASTBACKPROJ(current_range, 2000);
+			//Status = SP_API_BACKPROJ(current_range);
+			
+			if (Status != SP_SUCCESS) {
+				MAIN_PRINT_DBG_MSG("BackProjection failed: 0x%x\n", Status);
+				//gu32RCPOpStatus |= RCP_MAIN_OPSTATUS_SP_ERR;
+				break;
+			}
+			/* // saving BP output to csv :
+			#ifdef save_interim_outputs
+				FILE* fp = fopen("/home/orin/codes/SAR2D/RC_Ver2d/test/DR/BP_mag.csv", "w");	
+				Complex *h_BP_IQ_Data = (Complex *)malloc(SP_GRID_SIZE * sizeof(Complex));
+				for (int x=0; x<SP_GRID_PIXELS_X; ++x) {
+					for (int y=0; y<SP_GRID_PIXELS_Y; ++y) {					
+						cudaMemcpy(h_BP_IQ_Data, d_BP_IQ_Data, SP_GRID_SIZE * sizeof(Complex), cudaMemcpyDeviceToHost);
+						float I = h_BP_IQ_Data[(size_t)x*SP_GRID_PIXELS_Y + y].x, Q = h_BP_IQ_Data[(size_t)x*SP_GRID_PIXELS_Y + y].y;
+						float mag = sqrtf(I*I + Q*Q);
+						//float ph  = atan2f(Q, I);
+						fprintf(fp, "%.6g\n", mag);
+					}
+					fputc('\n', fp);
+				}
+				free(h_BP_IQ_Data);
+				fclose(fp);
+			#endif*/
+			Status = process_mode(current_mode);
+			if (Status != SP_SUCCESS) {
+				MAIN_PRINT_DBG_MSG("Processing failed for mode %d\n", current_mode);
+				//gu32RCPOpStatus |= RCP_MAIN_OPSTATUS_SP_ERR;
+				return NULL;
+			}
+			//if (current_mode != MODE_DOPPLER || render_buffer.current_index >= 128) {
+				//send_to_display(Image_data, current_mode);
+				//sem_post(&render_buffer.sem_image_ready);
+			//}
+			
+			// ******************* GET NEXT FRAME ************************//
+			sem_post(&sem_Rx_next);     // My Comment : LATER decide whether GUI delay in rendering needs to be considered before receiving next fram or not.. It all depends on whether rendering/display time is negligible compared to frame interval or significant enough to cause timing issues with PCIe reception. So Profile the rendering delay using clock_gettime() or gettimeofday(). If it's too long or variable, move sem_post(&sem_Rx_next) into render_overlay_and_display()  
+        }
+		else {
+			if (!standby_logged) {
+				printf("[SP] Entered Standby... sleeping to save power\n");
+				standby_logged = 1;
+			}
+			usleep(100000);
+			continue;
+		}
+    }
+    return NULL;
+}
+
+

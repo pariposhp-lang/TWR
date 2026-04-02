@@ -1,0 +1,1322 @@
+MAIN_API_NEW.c
+==============================================================================================================================
+==============================================================================================================================
+
+#if 1 // WORKING COPY - DO NOT DELETE -
+/****************************************************************************
+**+------------------------------------------------------------------------+**
+**|                                                                        |**
+**|                Copyright 2025 Mistral Solutions Pvt Ltd.               |**
+**|                          ALL RIGHTS RESERVED.                          |**
+**|                                                                        |**
+**| This software is protected by copyright law, international agreement   |**
+**| and other intellectual property rights. This software may be used only |**
+**| in accordance with the terms of such license and with the inclusion of |**
+**| the above copyright notice.                                            |**
+**|                                                                        |**
+**| This software or any other copies thereof are not be provided or       |**
+**| otherwise made available to any other person. No title to and/or       |**
+**| ownership of the software is hereby transferred.                       |**
+**|                                                                        |**
+**+------------------------------------------------------------------------+**
+****************************************************************************/
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
+#include <ctype.h>
+#include <errno.h>
+#include <unistd.h>
+#include <pthread.h>
+#include <semaphore.h>
+#include <signal.h>
+#include <sched.h>
+#include <poll.h>
+#include "../../HI/src/HI_API.h"
+
+#include "MAIN_API.h"
+#include "mainCore.h"
+#include "mainExtern.h"
+#include "mainError.h"
+#include "rcpError.h"
+
+#include "spTypedef.h"
+#include "spDefines.h"
+#include "spGlobals.h"
+
+#include "core5_processor.h"
+#include "spCore.h"
+
+#include "VideoStreamer_API.h"
+
+#include "mainDebugMsg.h"
+#include "debug_utils.h"
+
+#include <zmq.h>
+#include <PCIe_Module.h>
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <fcntl.h>
+
+#define SP_SUCCESS (0)
+#define SP_FAILURE (1)
+
+#define STATUS_HANDLER(Status) \
+    if (Status != SP_SUCCESS)  \
+        return Status;
+
+#ifndef UNUSED
+#define UNUSED(x) (void)(x)
+#endif
+
+#define DATA_SIZE 1024 * 1024
+
+void *g_zmq_context = NULL;
+void *g_zmq_socket = NULL;
+void *g_pub_socket = NULL;
+
+/* -------------------- Shared radar globals (kept as existing) ------------- */
+static RadarMode last_mode = MODE_STANDBY;
+static RadarMode new_mode;
+static RadarRange new_range;
+static int new_num_targets;
+
+static void apply_mode_grid(StreamerHandle hBP, StreamerHandle hActual, StreamerHandle hMode, int mode_idx);
+
+/* TEST */
+int subchoice = 0;
+
+int Send_Data_FLag = 1;
+
+static const char *ERROR_LOG_PATH = "/home/orin/codes/SAR2D/RC_Ver2/logs/error.log";
+
+/* Only set a flag & unblock waiters inside signal handler */
+static void request_shutdown_from_signal(int sig)
+{
+    UNUSED(sig);
+    SP_TERMINATE_FLAG = 1;
+
+    Send_Data_FLag = 0;
+
+    /* Unblock any waiting threads (async-signal-safe calls only) */
+    sem_post(&shared_rx_buffer.sem_data_ready);
+    sem_post(&render_buffer.sem_image_ready);
+    sem_post(&sem_start_Rx);
+    sem_post(&sem_Rx_next);
+}
+
+int is_config_changed(RadarMode new_mode, RadarRange new_range,
+                      int new_num_targets)
+{
+    if (new_mode != config.mode || new_range != config.range || new_num_targets != SP_NUM_TARGETS)
+        return 1;
+    return 0;
+}
+
+static void print_targets(int num_p, const float *Range_p, const float *Az_p, const float *El_p)
+{
+    printf("Target Settings:\n");
+    printf("Num_tgt:%d\n", num_p);
+    printf("Target Range=[");
+    for (int i = 0; i < num_p; i++)
+        printf("%s%.2f", i ? ", " : "", Range_p[i]);
+    printf("] m \n");
+    printf("Target_Az=[");
+    for (int i = 0; i < num_p; i++)
+        printf("%s%.1f", i ? ", " : "", Az_p[i]);
+    printf("] deg\n");
+    printf("Target_elev  =[");
+    for (int i = 0; i < num_p; i++)
+        printf("%s%.1f", i ? ", " : "", El_p[i]);
+    printf("] deg\n");
+}
+
+/* NEW : 22/09/2025 */
+static void apply_mode_grid(StreamerHandle hBP, StreamerHandle hActual, StreamerHandle hMode, int mode_idx)
+{
+    float down_cm, cross_cm, step_down_cm, step_cross_cm;
+
+    switch (mode_idx)
+    {
+    case RANGE_4M:
+        // printf("--------------->RANGE_4M\n");
+        down_cm = 400.f;
+        cross_cm = 300.f;
+        step_down_cm = 50.f;
+        step_cross_cm = 10.f;
+        break;
+    case RANGE_8M:
+        // printf("--------------->RANGE_8M\n");
+        down_cm = 800.f;
+        cross_cm = 600.f;
+        step_down_cm = 100.f;
+        step_cross_cm = 20.f;
+        break;
+    case RANGE_20M:
+        // printf("--------------->RANGE_20M\n");
+        down_cm = 2000.f;
+        cross_cm = 1200.f;
+        step_down_cm = 200.f;
+        step_cross_cm = 50.f;
+        break;
+    default:
+        printf("--------------->Default\n");
+        down_cm = 800.f;
+        cross_cm = 600.f;
+        step_down_cm = 100.f;
+        step_cross_cm = 20.f;
+        break;
+    }
+
+    vs_set_physical_grid_cm(hBP, down_cm, cross_cm, step_down_cm, step_cross_cm);
+    vs_set_physical_grid_cm(hActual, down_cm, cross_cm, step_down_cm, step_cross_cm);
+    vs_set_physical_grid_cm(hMode, down_cm, cross_cm, step_down_cm, step_cross_cm);
+}
+
+/* Helper: safe string-to-int parsing used by command thread */
+static int parse_json_int_field(const char *buf, const char *fieldname, int *out)
+{
+    const char *p = strstr(buf, fieldname);
+    if (!p)
+        return -1;
+    if (sscanf(p, "\"%*[^\\\"]\"%*[^0-9]%d", out) == 1)
+        return 0;
+    return -1;
+}
+
+int zmq_connect_to_gui()
+{
+    const char *GUI_ADDR = "tcp://127.0.0.1:5000";
+
+    g_zmq_context = zmq_ctx_new();
+    if (!g_zmq_context)
+    {
+        printf("[ZMQ] Failed to create context\n");
+        return -1;
+    }
+
+    g_zmq_socket = zmq_socket(g_zmq_context, ZMQ_REQ);
+    if (!g_zmq_socket)
+    {
+        printf("[ZMQ] Failed to create REQ socket\n");
+        return -1;
+    }
+
+    printf("[ZMQ] Connecting to GUI at %s...\n", GUI_ADDR);
+
+    if (zmq_connect(g_zmq_socket, GUI_ADDR) != 0)
+    {
+        printf("[ZMQ] Connection error: %s\n", zmq_strerror(errno));
+        return -1;
+    }
+
+    printf("[ZMQ] Connection established successfully.\n");
+    return 0;
+}
+
+static int read_int_menu(int *out)
+{
+    char buf[64];
+
+    for (;;)
+    {
+        errno = 0;
+        if (!fgets(buf, sizeof buf, stdin))
+        {
+            if (errno == EINTR)
+            {
+                continue;
+            }
+            return 0;
+        }
+
+        char *p = buf;
+        while (isspace((unsigned char)*p))
+            p++;
+
+        if (*p == '\0')
+        {
+            printf("Please enter a number: ");
+            fflush(stdout);
+            continue;
+        }
+
+        char *end = NULL;
+        long v = strtol(p, &end, 10);
+        if (p == end)
+        {
+            printf("Invalid input. Please enter a number: ");
+            fflush(stdout);
+            continue;
+        }
+
+        *out = (int)v;
+        return 1;
+    }
+}
+
+int send_json_command(uint16_t CommandId, uint16_t MSgFlag)
+{
+    // printf("[ZMQ] MSgFlag %d\n", MSgFlag);
+
+    if (!g_zmq_socket)
+    {
+        printf("[ZMQ] ERROR: GUI socket not initialized! Call zmq_connect_to_gui() first.\n");
+        return -1;
+    }
+
+    char json_str[256];
+
+    snprintf(json_str, sizeof(json_str),
+             "{ \"CommandId\": %u, "
+             "\"MsgFlag\": %u, "
+             "\"MsgFooter\": 22136, "
+             "\"MsgHeader\": 4660, "
+             "\"MsgSize\": 1 }",
+             CommandId, MSgFlag);
+
+    printf("[ZMQ] Sending JSON: %s\n", json_str);
+
+    int rc = zmq_send(g_zmq_socket, json_str, strlen(json_str), 0);
+    if (rc == -1)
+    {
+        printf("[ZMQ] Send failed: %s\n", zmq_strerror(errno));
+        return -1;
+    }
+
+    char reply[128] = {0};
+    zmq_recv(g_zmq_socket, reply, sizeof(reply), 0);
+    printf("[ZMQ] GUI Reply: %s\n", reply);
+
+    return 0;
+}
+
+void init_publisher()
+{
+    g_zmq_context = zmq_ctx_new();
+    g_pub_socket = zmq_socket(g_zmq_context, ZMQ_PUB);
+
+    if (zmq_bind(g_pub_socket, "tcp://*:5002") != 0)
+    {
+        printf("PUB bind failed: %s\n", zmq_strerror(errno));
+        exit(1);
+    }
+
+    printf("PUB ready at tcp://*:5002\n");
+
+    usleep(200 * 1000); // 200 ms
+}
+
+const char *pathsActual[3] = {
+    "Tgt6/Actual_out_2025-10-08_12-29-43.bin",
+    "Tgt7/Actual_out_2025-10-08_12-32-54.bin",
+    "Tgt8/Actual_out_2025-10-08_12-35-05.bin"};
+
+const char *pathsNormal[3] = {
+    "Tgt6/Normal_out_2025-10-08_12-29-43.bin",
+    "Tgt7/Normal_out_2025-10-08_12-32-54.bin",
+    "Tgt8/Normal_out_2025-10-08_12-35-05.bin"};
+
+#define WIDTH 400
+#define HEIGHT 100
+
+float f32ActualData[WIDTH * HEIGHT];
+float f32NormalData[WIDTH * HEIGHT];
+
+int framecount = 0;
+
+void load_float_arrays()
+{
+    const char *fileA = pathsActual[framecount];
+    const char *fileB = pathsNormal[framecount];
+
+    FILE *fp1 = fopen(fileA, "rb");
+    if (!fp1)
+    {
+        printf("Error opening %s\n", fileA);
+        return;
+    }
+
+    int FF = fread(f32ActualData, sizeof(float), WIDTH * HEIGHT, fp1);
+    fclose(fp1);
+    if (FF)
+    {
+    }
+
+    FILE *fp2 = fopen(fileB, "rb");
+    if (!fp2)
+    {
+        printf("Error opening %s\n", fileB);
+        return;
+    }
+
+    int FF2 = fread(f32NormalData, sizeof(float), WIDTH * HEIGHT, fp2);
+    fclose(fp2);
+    if (FF2)
+    {
+    }
+
+    // printf("Loaded frame %d: %s and %s\n",
+    //        framecount, fileA, fileB);
+}
+
+void send_raw_bin_packet()
+{
+    const char *topic = "Rawdata";
+    size_t topicLen = strlen(topic);
+
+    unsigned short header = 0x1234;
+    unsigned short footer = 0x5678;
+    unsigned short id = 0x0A0A;
+
+    int datasize = sizeof(float) * WIDTH * HEIGHT;
+
+    size_t bufferSize =
+        topicLen + (3 * sizeof(unsigned short)) + sizeof(int) + datasize * 2;
+
+    char *buffer = malloc(bufferSize);
+
+    size_t offset = 0;
+
+    memcpy(buffer + offset, topic, topicLen);
+    offset += topicLen;
+
+    memcpy(buffer + offset, &header, 2);
+    offset += 2;
+    memcpy(buffer + offset, &id, 2);
+    offset += 2;
+    memcpy(buffer + offset, &datasize, 4);
+    offset += 4;
+
+    memcpy(buffer + offset, f32ActualData, datasize);
+    offset += datasize;
+
+    memcpy(buffer + offset, f32NormalData, datasize);
+    offset += datasize;
+
+    memcpy(buffer + offset, &footer, 2);
+    offset += 2;
+
+    zmq_send(g_pub_socket, buffer, bufferSize, 0);
+
+    free(buffer);
+}
+
+// function to copy the shared_rx_buffer.input_IQ_buffer to a local buffer
+void copy_IQ_data(float *local_buffer, size_t size)
+{
+    pthread_mutex_lock(&shared_rx_buffer.lock);
+    memcpy(local_buffer, shared_rx_buffer.input_IQ_buffer, size);
+    pthread_mutex_unlock(&shared_rx_buffer.lock);
+}
+
+void send_with_timer()
+{
+#if 1
+    load_float_arrays(); // read bin files
+
+#else
+    for (int i = 0; i < 10; i++)
+        printf("f32ActualData[%d]: %f || f32NormalData[%d]: %f\n", i, f32ActualData[i], i, f32NormalData[i]);
+
+    copy_IQ_data(f32ActualData, sizeof(f32ActualData));
+    copy_IQ_data(f32NormalData, sizeof(f32NormalData));
+#endif
+
+    send_raw_bin_packet(); // send over ZMQ PUB
+
+    framecount++;
+
+    if (framecount == 3)
+        framecount = 0;
+}
+
+/***************************************TEST AREA*********************************************/
+typedef enum
+{
+    eFOUR_M = 0,
+    /**< Four Meter Range >**/
+
+    eEIGHT_M = 1,
+    /**< Eight Meter Range >**/
+
+    eTWENTY_M = 2
+    /**< Twenty Meter Range >**/
+
+} TWR_EN_RANGE;
+
+TWR_EN_RANGE rangeType = eFOUR_M;
+int wifiEnable = 1;
+
+void hiCallback(HI_EN_SWITCH switchId, unsigned int clicks)
+{
+    switch (switchId)
+    {
+    case eHI_RANGE:
+        if (clicks < TWR_RANGE_MODES)
+        {
+            rangeType = clicks - 1;
+        }
+        break;
+    case eHI_WIFI:
+        if (clicks)
+        {
+            wifiEnable = !wifiEnable;
+            if (wifiEnable)
+            {
+                REMOTE_Start(8888, 4);
+            }
+            else
+            {
+                REMOTE_Stop();
+            }
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+static sem_t sem_range_sel;
+static sem_t sem_wifi_en;
+
+static void range_select_cb(HI_EN_SWITCH switchId, unsigned int clicks)
+{
+    if (switchId != eHI_RANGE)
+        return;
+
+    if (clicks)
+        printf("*");
+
+    sem_post(&sem_range_sel);
+}
+
+static void wifi_en_cb(HI_EN_SWITCH switchId, unsigned int clicks)
+{
+    if (switchId != eHI_WIFI)
+        return;
+
+    if (clicks)
+        printf("#");
+
+    sem_post(&sem_wifi_en);
+}
+
+static int send_data_flag = 0;
+static pthread_mutex_t pub_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/*********************************************************************************************/
+
+/* ---------------------------- Main Function ---------------------------- */
+int main()
+{
+    int Status;
+
+    /*PCIe Initialisation*/
+    printf("Initialising PCIe...\n");
+    DTC_PCIe_Init();
+
+    /*Connect with GUI*/
+    printf("Connecting with GUI...\n");
+    Status = zmq_connect_to_gui();
+
+    printf("Starting HI Module\n");
+    Status = HI_start(4);
+    STATUS_HANDLER(Status);
+    HI_SwitchRegisterCallback(hiCallback);
+
+    printf("Initializing ZMQ publisher...\n");
+    init_publisher();
+
+    if (!hBP)
+    {
+        hBP = vs_create(SP_GRID_PIXELS_X, SP_GRID_PIXELS_Y, "BP");
+        hActual = vs_create(SP_GRID_PIXELS_X, SP_GRID_PIXELS_Y, "Actual");
+        hMode = vs_create(SP_GRID_PIXELS_X, SP_GRID_PIXELS_Y, "Mode");
+
+        vs_enable_display(hBP, 0);
+        vs_enable_display(hActual, 0);
+        vs_enable_display(hMode, 0);
+
+        // Serve three HTTP MJPEG streams:
+        vs_start(hBP, /*core*/ 1, /*port*/ 8080);
+        vs_start(hActual, /*core*/ 1, /*port*/ 8081);
+        vs_start(hMode, /*core*/ 1, /*port*/ 8082);
+
+        vs_enable_streaming(hBP, 1);
+        vs_enable_streaming(hActual, 1);
+        vs_enable_streaming(hMode, 1);
+    }
+
+    if (!hBP)
+    {
+        hBP = vs_create(SP_GRID_PIXELS_X, SP_GRID_PIXELS_Y, "BP");
+        hActual = vs_create(SP_GRID_PIXELS_X, SP_GRID_PIXELS_Y, "Actual");
+        hMode = vs_create(SP_GRID_PIXELS_X, SP_GRID_PIXELS_Y, "Mode");
+
+        vs_enable_display(hBP, 0);
+        vs_enable_display(hActual, 0);
+        vs_enable_display(hMode, 0);
+
+        // Serve three HTTP MJPEG streams:
+        vs_start(hBP, /*core*/ 1, /*port*/ 8080);
+        vs_start(hActual, /*core*/ 1, /*port*/ 8081);
+        vs_start(hMode, /*core*/ 1, /*port*/ 8082);
+
+        vs_enable_streaming(hBP, 1);
+        vs_enable_streaming(hActual, 1);
+        vs_enable_streaming(hMode, 1);
+    }
+
+    int globals_inited = 0;
+    int core4_started = 0, core5_started = 0;
+
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
+
+    /* Error log */
+    if (init_error_log(ERROR_LOG_PATH) != 0)
+    {
+        fprintf(stderr, "Failed to open error log at %s\n", ERROR_LOG_PATH);
+    }
+    else
+    {
+        write_error_log("Error Log :\n");
+        fflush(error_log_fp);
+    }
+
+    /* Signal handling */
+    signal(SIGINT, request_shutdown_from_signal);
+    signal(SIGTERM, request_shutdown_from_signal);
+
+    uint16_t main_rc_status = MAIN_SUCCESS;
+
+    /* ===== Init system-wide globals ===== */
+    if (init_globals() != RCP_SUCCESS)
+    {
+        main_rc_status = MAIN_ERR_CONFIG_INIT;
+        goto CLEANUP_MINIMAL;
+    }
+
+    if (mainRCPInitialize() != RCP_SUCCESS)
+    {
+        main_rc_status = MAIN_ERR_CONFIG_INIT;
+        goto CLEANUP_MINIMAL;
+    }
+
+    /* ===== Seed local config from shared config ===== */
+    float new_target_ranges[MAX_TARGETS];
+    float new_target_angles[MAX_TARGETS];
+    float new_target_ele_angles[MAX_TARGETS];
+
+    pthread_mutex_lock(&config_mutex);
+    new_mode = config.mode;
+    new_range = config.range;
+    new_num_targets = SP_NUM_TARGETS;
+    memcpy(new_target_ranges, SP_TARGET_RANGES, sizeof(new_target_ranges));
+    memcpy(new_target_angles, SP_TARGET_ANGLES, sizeof(new_target_angles));
+    memcpy(new_target_ele_angles, SP_TARGET_ELE_ANGLES, sizeof(new_target_ele_angles));
+    pthread_mutex_unlock(&config_mutex);
+
+    /* ===== Start worker threads ===== */
+    pthread_t core4_thread, core5_thread; // core1_thread,
+
+    if (pthread_create(&core4_thread, NULL, spCore_Task, NULL) != 0)
+    {
+        MAIN_PRINT_DBG_MSG("Failed to create SP thread\n");
+        main_rc_status = MAIN_ERR_THREAD_CORE4;
+        goto CLEANUP_JOIN_PARTIAL;
+    }
+
+    core4_started = 1;
+    if (pthread_create(&core5_thread, NULL, PCIe_DataRx_Task, NULL) != 0)
+    {
+        MAIN_PRINT_DBG_MSG("Failed to create PCIe Rx thread\n");
+        main_rc_status = MAIN_ERR_THREAD_CORE5;
+        goto CLEANUP_JOIN_PARTIAL;
+    }
+    core5_started = 1;
+    /* ===== Pin threads to cores (best-effort) ===== */
+    cpu_set_t main_cpuset, cpuset_core4, cpuset_core5; // cpuset_core1
+    CPU_ZERO(&main_cpuset);
+    CPU_SET(0, &main_cpuset);
+    CPU_ZERO(&cpuset_core4);
+    CPU_SET(4, &cpuset_core4);
+    CPU_ZERO(&cpuset_core5);
+    CPU_SET(5, &cpuset_core5);
+
+    if (pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &main_cpuset) == 0)
+        printf("Pinned Main thread to Core 0\n");
+
+    if (pthread_setaffinity_np(core4_thread, sizeof(cpu_set_t), &cpuset_core4) == 0)
+        printf("Core4_Main pinned to Core 4\n");
+
+    if (pthread_setaffinity_np(core5_thread, sizeof(cpu_set_t), &cpuset_core5) == 0)
+        printf("Core5_Main pinned to 1Core 5\n");
+
+    /* Menu loop */
+    apply_mode_grid(hBP, hActual, hMode, new_range);
+
+    int Range_Cycle = 0;
+    int Wifi_Cycle = 0;
+
+    while (!SP_TERMINATE_FLAG)
+    {
+        /*Menu Selection*/
+        int16_t commandId = 0;
+
+/*GPIO OR USER INPUT*/
+#if 1
+        /* Blocking GPIO range selector using HI API callback + semaphore.
+                    Registers a short-lived callback that posts a semaphore when the
+                    eHI_RANGE switch is actuated. The main thread then blocks on the
+                    semaphore and applies the selected range (1..3 -> 4m/8m/20m). */
+
+        // static int g_range_cb_registered = 0;
+        // static int g_wifi_en_registered = 0;
+
+        if (sem_init(&sem_range_sel, 0, 0) != 0)
+        {
+            perror("sem_init(sem_range_sel)");
+        }
+        else
+        {
+            /* Register callback that will wake the semaphore on range events */
+            HI_SwitchRegisterCallback(range_select_cb);
+        }
+
+        if (sem_init(&sem_wifi_en, 0, 0) != 0)
+        {
+            perror("sem_init(sem_wifi_en)");
+        }
+        else
+        {
+            /* Register callback that will wake the semaphore on wifi events */
+            HI_SwitchRegisterCallback(wifi_en_cb);
+        }
+
+        /* Blocking wait for a range GPIO event and apply selection */
+        printf("Waiting for GPIO Range selection...\n");
+
+        /* If termination requested, skip blocking wait */
+        if (!SP_TERMINATE_FLAG)
+        {
+            /* Block until a range switch event occurs (or interrupted) */
+            if (sem_trywait(&sem_range_sel) != 0)
+            {
+                if (errno == EINTR)
+                    continue;
+                perror("sem_wait(sem_range_sel)");
+                break;
+            }
+            else
+            {
+                Range_Cycle++;
+
+                if (Range_Cycle == 4)
+                    Range_Cycle = 1;
+
+                commandId = 0x0A02;
+                send_json_command(commandId, Range_Cycle);
+
+                if (Range_Cycle == 1)
+                    new_range = RANGE_4M;
+                else if (Range_Cycle == 2)
+                    new_range = RANGE_8M;
+                else
+                    new_range = RANGE_20M;
+
+                printf("Applied GPIO-selected range: %s\n",
+                       new_range == RANGE_4M ? "4 m" : (new_range == RANGE_20M ? "20 m" : "8 m"));
+
+                /* apply grid immediately for immediate visual feedback */
+                apply_mode_grid(hBP, hActual, hMode, new_range);
+
+                /* update shared config similarly to normal menu flow */
+                pthread_mutex_lock(&config_mutex);
+                config.range = new_range;
+                config.updated = 1;
+                pthread_mutex_unlock(&config_mutex);
+            }
+
+             /* Block until a range switch event occurs (or interrupted) */
+            if (sem_wait(&sem_wifi_en) != 0)
+            {
+
+                printf("Inside sem_wait $$$$$$$\n");
+
+                if (errno == EINTR)
+                    continue;
+                perror("sem_wait(sem_wifi_en)");
+                break;
+            }
+            else
+            {
+                Wifi_Cycle++;
+
+                if (Wifi_Cycle == 3)
+                    Wifi_Cycle = 1;
+
+                commandId = 0x0A08;
+                send_json_command(commandId, Wifi_Cycle);
+            }
+#else
+
+        int Menu_Choice = -1;
+        /* publisher trigger and its mutex */
+
+        printf("*********MENU SELECTION**********\n");
+        printf("1. Operation Mode Selection\n");
+        printf("2. Range Selection\n");
+        printf("3. Active Mode Selection\n");
+        printf("4. System Power Mode Selection\n");
+        printf("5. Data Request\n");
+        printf("6. Set Log Mode\n");
+        printf("7. Set Playback Mode\n");
+        printf("8. Set Readback Mode\n");
+        printf("9. Set Wi-Fi Mode\n");
+        printf("10. Set Battery Level\n");
+        printf("11. Exit\n");
+        printf("********************************\n");
+        printf("Enter your choice: ");
+
+        if (!read_int_menu(&Menu_Choice))
+        {
+            goto CLEANUP_JOIN_PARTIAL;
+        }
+
+        printf("You selected option: %d\n", Menu_Choice);
+
+        /* Handle commands (mirrors original logic) */
+        if (Menu_Choice >= 0)
+        {
+            /* OPERATION MODE SELECTION */
+            if (Menu_Choice == 1)
+            {
+                commandId = 0x0A01;
+
+                printf("Enter Operation Mode Selection (1: TX, 2: BITE, 3: CAL): ");
+                read_int_menu(&subchoice); // scanf("%d", &subchoice);
+
+                if (subchoice == 1)
+                {
+                    //  Op_Mode = TX_MODE;
+                    printf("TX Mode selected.\n");
+                }
+                else if (subchoice == 2)
+                {
+                    // Op_Mode = BITE_MODE;
+                    printf("BITE Mode selected.\n");
+                }
+                else if (subchoice == 3)
+                {
+                    // Op_Mode = CAL_MODE;
+                    printf("CAL Mode selected.\n");
+                }
+                else
+                {
+                    printf("Invalid selection. Keeping previous mode.\n");
+                    return -1;
+                }
+
+                send_json_command(commandId, subchoice);
+            }
+
+            /* RANGE SELECTION */
+            else if (Menu_Choice == 2)
+            {
+                commandId = 0x0A02;
+
+                printf("Enter Range Selection (1: 4m, 2: 8m, 3: 20m): ");
+                read_int_menu(&subchoice);
+                ; // scanf("%d", &subchoice);
+
+                if (subchoice == 1)
+                {
+                    new_range = RANGE_4M;
+                    printf("4 m range selected.\n");
+                }
+                else if (subchoice == 2)
+                {
+                    new_range = RANGE_8M;
+                    printf("8 m range selected.\n");
+                }
+                else if (subchoice == 3)
+                {
+                    new_range = RANGE_20M;
+                    printf("20 m range selected.\n");
+                }
+                else
+                {
+                    pthread_mutex_lock(&config_mutex);
+                    new_range = config.range;
+                    pthread_mutex_unlock(&config_mutex);
+                    printf("Keeping previous range setting: %d m\n",
+                           new_range == RANGE_4M ? 4 : (new_range == RANGE_20M ? 20 : 8));
+                }
+
+                send_json_command(commandId, subchoice);
+            }
+
+            /* ACTIVE MODE SELECTION */
+            else if (Menu_Choice == 3)
+            {
+                commandId = 0x0A03;
+
+                printf("Enter Active Mode Selection (1: Normal, 2: Tracking, 3: Doppler, 4: Standby, 5: Exit): ");
+                read_int_menu(&subchoice);
+                ; // scanf("%d", &subchoice);
+
+                if (subchoice == 1)
+                {
+                    new_mode = MODE_NORMAL;
+                    printf("Normal Mode selected.\n");
+                }
+                else if (subchoice == 2)
+                {
+                    new_mode = MODE_TRACKING;
+                    printf("Tracking Mode selected.\n");
+                }
+                else if (subchoice == 3)
+                {
+                    new_mode = MODE_DOPPLER;
+                    printf("Doppler Mode selected.\n");
+                }
+                else if (subchoice == 4)
+                {
+                    new_mode = MODE_STANDBY;
+                    printf("Standby Mode selected.\n");
+                }
+                else
+                {
+                    SP_TERMINATE_FLAG = 1;
+                    break;
+                }
+
+                send_json_command(commandId, subchoice);
+            }
+
+            /* SYSTEM POWER MODE SELECTION */
+            else if (Menu_Choice == 4)
+            {
+                commandId = 0x0A04;
+
+                printf("Enter System Power Mode Selection (1: Standby, 2: Active, 3: High-Penetration): ");
+                read_int_menu(&subchoice); // scanf("%d", &subchoice);
+
+                if (subchoice == 1)
+                {
+                    printf("Standby Mode selected.\n");
+                }
+                else if (subchoice == 2)
+                {
+                    printf("Active Mode selected.\n");
+                }
+                else
+                {
+                    printf("High-Penetration Mode selected.\n");
+                }
+
+                send_json_command(commandId, subchoice);
+            }
+
+            /* DATA REQUEST */
+            else if (Menu_Choice == 5)
+            {
+                commandId = 0x0A0C;
+
+                // send_rawdata_packet();
+
+                while (Send_Data_FLag)
+                {
+                    send_with_timer();
+                    printf("*");
+                    usleep(100 * 1000); // 100 ms → 10 FPS
+                }
+            }
+
+            /*Set Log/Playback/Readback/Wi-Fi Mode*/
+            else if (Menu_Choice >= 6 && Menu_Choice <= 9)
+            {
+                static const int commandIds[] = {0x0A05, 0x0A06, 0x0A07, 0x0A08};
+                static const char *modeNames[] = {"Log", "Playback", "Readback", "WI-FI"};
+                int subchoice;
+
+                printf("Select %s Mode (1: Enable, 2: Disable): ", modeNames[Menu_Choice - 6]);
+                read_int_menu(&subchoice);
+
+                if (subchoice == 1)
+                {
+                    printf("%s Mode Enabled.\n", modeNames[Menu_Choice - 6]);
+                }
+                else if (subchoice == 2)
+                {
+                    printf("%s Mode Disabled.\n", modeNames[Menu_Choice - 6]);
+                }
+                else
+                {
+                    printf("Invalid selection. Keeping previous %s Mode.\n", modeNames[Menu_Choice - 6]);
+                    return -1;
+                }
+
+                send_json_command(commandIds[Menu_Choice - 6], subchoice);
+            }
+
+            /*Set Battery Level*/
+            else if (Menu_Choice == 10)
+            {
+                commandId = 0x0A09;
+                printf("Select Battery Level (1 - 100): ");
+                read_int_menu(&subchoice);
+                if (subchoice >= 1 && subchoice <= 100)
+                {
+                    printf("Battery Level set to %d%%.\n", subchoice);
+                }
+                else
+                {
+                    printf("Invalid selection. Please enter a value between 1 and 100.\n");
+                    return -1;
+                }
+                send_json_command(commandId, subchoice);
+            }
+
+            else
+            {
+                goto CLEANUP_JOIN_PARTIAL;
+            }
+#endif
+            /* Apply grid and update config as in original code */
+            apply_mode_grid(hBP, hActual, hMode, new_range);
+
+            pthread_mutex_lock(&config_mutex);
+            float new_target_ranges[MAX_TARGETS];
+            float new_target_angles[MAX_TARGETS];
+            float new_target_ele_angles[MAX_TARGETS];
+            memcpy(new_target_ranges, SP_TARGET_RANGES, sizeof(new_target_ranges));
+            memcpy(new_target_angles, SP_TARGET_ANGLES, sizeof(new_target_angles));
+            memcpy(new_target_ele_angles, SP_TARGET_ELE_ANGLES, sizeof(new_target_ele_angles));
+            new_num_targets = SP_NUM_TARGETS;
+            pthread_mutex_unlock(&config_mutex);
+
+            print_targets(new_num_targets, new_target_ranges, new_target_angles, new_target_ele_angles);
+
+            int config_changed = is_config_changed(new_mode, new_range, new_num_targets);
+            pthread_mutex_lock(&config_mutex);
+            if (config_changed)
+            {
+                config.mode = new_mode;
+                config.range = new_range;
+                SP_NUM_TARGETS = new_num_targets;
+                memcpy(SP_TARGET_RANGES, new_target_ranges, sizeof(SP_TARGET_RANGES));
+                memcpy(SP_TARGET_ANGLES, new_target_angles, sizeof(SP_TARGET_ANGLES));
+                memcpy(SP_TARGET_ELE_ANGLES, new_target_ele_angles, sizeof(SP_TARGET_ELE_ANGLES));
+                config.updated = 1;
+
+                MAIN_PRINT_DBG_MSG("Radar Config Settings: Mode =%d \n, Range = %d \n", (int)new_mode, (int)new_range);
+                printf("Radar Config Settings: Mode =%d \n, Range = %d \n", (int)new_mode, (int)new_range);
+
+                MAIN_PRINT_DBG_MSG("MAIN_RC Configuration is updated.\n");
+                printf("MAIN_RC Configuration is updated.\n");
+            }
+            pthread_mutex_unlock(&config_mutex);
+
+            if (config_changed && new_mode != MODE_STANDBY && last_mode == MODE_STANDBY)
+            {
+                printf("***************Posting sem_start_Rx from MAIN_API_NEW.c\n");
+                sem_post(&sem_start_Rx);
+            }
+            last_mode = new_mode;
+        }
+
+        // free(buf);
+        // zmq_msg_close(&msg);
+
+    } /* end while rep thread */
+
+    zmq_close(g_pub_socket);
+    zmq_ctx_destroy(g_zmq_context);
+
+/* ==== CLEANUP JOIN PARTIAL ==== */
+CLEANUP_JOIN_PARTIAL:
+{
+    void *ret_core4 = NULL, *ret_core5 = NULL;
+    /* signal termination to other tasks */
+    SP_TERMINATE_FLAG = 1;
+
+    /* wake up any semaphores */
+    sem_post(&shared_rx_buffer.sem_data_ready);
+    sem_post(&render_buffer.sem_image_ready);
+    sem_post(&sem_start_Rx);
+    sem_post(&sem_Rx_next);
+
+    /* wake publisher if waiting */
+    pthread_mutex_lock(&pub_mutex);
+    send_data_flag = 1;
+    pthread_mutex_unlock(&pub_mutex);
+
+    if (core4_started)
+    {
+        int thread_status = pthread_join(core4_thread, &ret_core4);
+        if (thread_status == 0)
+        {
+            printf("pthread_join of core4 thread is successful\n");
+        }
+        else
+        {
+            fprintf(stderr, "pthread_join of core 4 failed ; %s\n", strerror(thread_status));
+        }
+    }
+
+    if (core5_started)
+    {
+        int thread_status = pthread_join(core5_thread, &ret_core5);
+        if (thread_status == 0)
+        {
+            printf("pthread_join of core5 thread is successful\n");
+        }
+        else
+        {
+            fprintf(stderr, "pthread_join of core 5 failed ; %s\n", strerror(thread_status));
+        }
+    }
+
+    if (globals_inited)
+        destroy_globals();
+    mainRCPDeinitialize();
+    // vs_integ_stop();
+    close_error_log();
+    printf("CLEANUP_JOIN_PARTIAL DONE\n");
+
+    return (int)main_rc_status;
+}
+
+CLEANUP_MINIMAL:
+{
+    close_error_log();
+    printf("CLEANUP_MINIMAL DONE\n");
+    return (int)main_rc_status;
+}
+}
+#endif
+===============================================================================================================================
+===============================================================================================================================
+
+===============================================================================================================================
+hiCore.c
+===============================================================================================================================
+// #define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <gpiod.h>
+#include <poll.h>
+#include <unistd.h>
+#include <time.h>
+#include <signal.h>
+#include <string.h>
+#include <errno.h>
+#include <pthread.h>
+#include <sched.h>
+#include "HI_API.h"
+
+#ifndef UNUSED
+#define UNUSED(x) (void)(x)
+#endif
+
+
+#define CLICK_WINDOW_MS 1000
+#define POLL_TIMEOUT_MS 100
+
+static const unsigned int lineOffsets[HI_NUM_GPIOS] = {106, 122, 85, 105, 134};
+static const char *consumerName = "humanInterface";
+
+typedef struct {
+    struct gpiod_line *line;
+    int fd;
+    struct timespec lastRise;
+    unsigned int clickCount;
+} HI_SwitchInfo;
+
+HI_SwitchCallback callbackFunc;
+static HI_SwitchInfo switchInfos[HI_NUM_GPIOS];
+static struct pollfd pollFds[HI_NUM_GPIOS];
+static struct gpiod_chip *gpioChip = NULL;
+static volatile sig_atomic_t hiRunning = 0;
+static pthread_t monitorThread;
+
+static long diffMs(const struct timespec *newTs, const struct timespec *oldTs) {
+    long secDiff = newTs->tv_sec - oldTs->tv_sec;
+    long nsecDiff = newTs->tv_nsec - oldTs->tv_nsec;
+    return secDiff * 1000 + nsecDiff / 1000000;
+}
+// Initialize switch monitoring (must call before others)
+int hiSwitchMonitorInit(void) {
+    int ret;
+
+    gpioChip = gpiod_chip_open(HI_CHIP_DEVICE);
+    if (!gpioChip) {
+        perror("HI MOD gpiod_chip_open");
+        return EXIT_FAILURE;
+    }
+
+    for (int i = 0; i < HI_NUM_GPIOS; ++i) {
+        switchInfos[i].line = gpiod_chip_get_line(gpioChip, lineOffsets[i]);
+        if (!switchInfos[i].line) {
+            fprintf(stderr, "HI MOD Failed to get line %u\n", lineOffsets[i]);
+            return EXIT_FAILURE;
+        }
+        ret = gpiod_line_request_rising_edge_events(switchInfos[i].line, consumerName);
+        if (ret < 0) {
+            fprintf(stderr, "HI MOD Cannot request events for line %u\n", lineOffsets[i]);
+            return EXIT_FAILURE;
+        }
+        switchInfos[i].fd = gpiod_line_event_get_fd(switchInfos[i].line);
+        switchInfos[i].lastRise.tv_sec = 0;
+        switchInfos[i].lastRise.tv_nsec = 0;
+        switchInfos[i].clickCount = 0;
+
+        pollFds[i].fd = switchInfos[i].fd;
+        pollFds[i].events = POLLIN;
+    }
+    return 0;
+}
+
+// Clean up resources
+void hiSwitchMonitorCleanup(void) {
+    if (gpioChip) {
+        for (int i = 0; i < HI_NUM_GPIOS; ++i) {
+            gpiod_line_release(switchInfos[i].line);
+        }
+        callbackFunc = NULL;
+        gpiod_chip_close(gpioChip);
+        gpioChip = NULL;
+    }
+}
+
+// Monitoring loop executed in thread
+void *monitorRoutine(void *arg) {
+
+    UNUSED(arg);
+
+    struct gpiod_line_event evt;
+    struct timespec now;
+    int ret;
+    long delta;
+
+    while (hiRunning ) {
+        ret = poll(pollFds, HI_NUM_GPIOS, POLL_TIMEOUT_MS);
+        if (ret < 0) {
+            if (errno == EINTR) continue;
+            perror("HI MOD GPIO poll Error");
+            break;
+        }
+        // Handle edge events
+        for (int i = 0; i < HI_NUM_GPIOS; ++i) {
+            if (pollFds[i].revents & POLLIN) {
+                if (gpiod_line_event_read(switchInfos[i].line, &evt) == 0 &&
+                    evt.event_type == GPIOD_LINE_EVENT_RISING_EDGE) {
+                    struct timespec currentTs = evt.ts;
+                    if (switchInfos[i].clickCount == 0) {
+                        // start new sequence
+                        switchInfos[i].clickCount = 1;
+                    } else {
+                        delta = diffMs(&currentTs, &switchInfos[i].lastRise);
+                        if (delta <= CLICK_WINDOW_MS) {
+                            switchInfos[i].clickCount++;
+                        } else {
+                            // previous sequence expired; callbackFunc and start new
+                            if (callbackFunc){
+                                callbackFunc(i, switchInfos[i].clickCount);
+                            }
+                            switchInfos[i].clickCount = 1;
+                        }
+                    }
+                    switchInfos[i].lastRise = currentTs;
+                }
+            }
+        }
+        // Check for sequence timeouts
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        for (int i = 0; i < HI_NUM_GPIOS; ++i) {
+            if (switchInfos[i].clickCount > 0) {
+                delta = diffMs(&now, &switchInfos[i].lastRise);
+                if (delta > CLICK_WINDOW_MS) {
+                    if (callbackFunc){
+                        callbackFunc(i, switchInfos[i].clickCount);
+                    }
+                    switchInfos[i].clickCount = 0;
+                    switchInfos[i].lastRise.tv_sec = 0;
+                }
+            }
+        }
+    }
+
+    hiSwitchMonitorCleanup();
+
+    return NULL;
+}
+
+/**
+ * Initialize and start monitoring switch lines on the given CPU core.
+ * This will open the gpiochip, request edge events, and spawn a monitoring thread.
+ * @param coreId the CPU core to pin the monitoring thread to
+ * @return 0 on success, 1 on error
+ */
+int HI_start(int coreId) {
+    if(hiRunning ) return EXIT_SUCCESS;
+
+    int ret = hiSwitchMonitorInit();
+    if(ret){
+        return ret;
+    }
+
+    hiRunning  = 1;
+    
+    if (pthread_create(&monitorThread, NULL, monitorRoutine, NULL) != 0) {
+        perror("HI_MOD pthread_create failed.");
+        return EXIT_FAILURE;
+    }
+    else{
+        printf("HI_MOD Monitor thread started.\n");
+    }
+
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    CPU_SET(coreId, &cpuset);
+    pthread_setaffinity_np(monitorThread, sizeof(cpuset), &cpuset);
+
+    return EXIT_SUCCESS;
+}
+
+// Stop monitoring: signals thread to exit, joins, and cleans up resources
+int HI_stop(void) {
+    if(!hiRunning ) return EXIT_SUCCESS;
+    if (!monitorThread) return EXIT_FAILURE;
+    hiRunning  = 0;
+    pthread_join(monitorThread, NULL);
+
+    return EXIT_SUCCESS;
+}
+
+// Register a callback for a specific switch index (0..HI_NUM_GPIOS-1)
+void HI_SwitchRegisterCallback(HI_SwitchCallback cb) {
+    callbackFunc = cb;
+}
+
+#if 0
+void exampleCallback(HI_EN_SWITCH gpio, unsigned int count) {
+    printf("Switch%u click sequence count: %u\n", gpio, count);
+}
+
+int main(void) {
+    HI_SwitchRegisterCallback(exampleCallback);
+    if (HI_start(2) < 0)
+        return EXIT_FAILURE;
+    sleep(100);
+    HI_stop();
+    return EXIT_SUCCESS;
+}
+ #endif
+

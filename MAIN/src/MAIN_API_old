@@ -1,0 +1,467 @@
+
+// /*****************************************************************************
+// **+------------------------------------------------------------------------+**
+// **|                                                                        |**
+// **|                Copyright 2025 Mistral Solutions Pvt Ltd.               |**
+// **|                          ALL RIGHTS RESERVED.                          |**
+// **|                                                                        |**
+// **| This software is protected by copyright law, international agreement   |**
+// **| and other intellectual property rights. This software may be used only |**
+// **| in accordance with the terms of such license and with the inclusion of |**
+// **| the above copyright notice.                                            |**
+// **|                                                                        |**
+// **| This software or any other copies thereof are not be provided or       |**
+// **| otherwise made available to any other person. No title to and/or       |**
+// **| ownership of the software is hereby transferred.                       |**
+// **|                                                                        |**
+// **+------------------------------------------------------------------------+**
+// *****************************************************************************/
+
+// /**
+//  * \file    MAIN_API.c
+//  * 
+//  * \brief Radar Controller main module source file 
+//  * 
+//  * \author  Sindhu
+//  * \note MAIN_API runs on Core 0 of ARM. It receives commands via console & updates 
+//  * RadarConfig struct. It Uses pthread_mutex to safely set config.mode, config.range, and config.updated = 1.
+//  * 
+//  */
+ 
+// /*
+//  *====================
+//  * Includes
+//  *====================
+//  */
+// #include <string.h>
+// #include <stdio.h>
+// #include <stdlib.h>
+// #include <pthread.h>
+// #include <semaphore.h>
+// #include <unistd.h>
+// #include <sched.h>
+// #include <signal.h>
+// #include <stdint.h> 
+// #include <errno.h>
+// #include <poll.h>
+// #include <ctype.h>
+
+// #include "MAIN_API.h"
+// #include "mainCore.h"
+// #include "spTypedef.h" // RadarMode, RadarRange
+// #include "spGlobals.h" // SP_TERMINATE_FLAG, config, semaphores
+// #include "mainError.h"
+// #include "rcpError.h" 
+// #include "mainDebugMsg.h"
+// #include "debug_utils.h"
+// #include "mainExtern.h" // for extern structures & semaphores
+// //#include "rcpCommon.h" - future use -- if it contains buffer indices, module IDs, core ID's -- to imitate old version of code
+// #define MAIN_DBG_STATUS_PRINT
+
+
+// #include "spCore.h" 
+// #include "core1_processor.h"
+// #include "core5_processor.h"
+
+// #ifndef UNUSED
+// #define UNUSED(x) (void)(x)
+// #endif
+
+// static void clear_input_buffer(void) {
+//     int c; while ((c = getchar()) != '\n' && c != EOF) {}
+// }
+
+// /* #define SAFE_SCANF(fmt, ...)                                     \
+//     do {                                                         \
+//         if (scanf(fmt, __VA_ARGS__) != 1) {                      \
+//             fprintf(stderr, "Invalid input. Please try again.\n");\
+//             clear_input_buffer();                                \
+//             continue;                                            \
+//         }                                                        \
+//     } while (0) */
+
+		
+// void mode_selection_menu() {
+//     printf("\n--- Mode Selection ---\n");
+// 	printf("0. Exit\n");
+//     printf("1. Normal Mode\n");
+//     printf("2. Tracking Mode\n");
+//     printf("3. Doppler Mode\n");
+// 	printf("4. Standby\n");
+//     printf("Enter mode choice: ");
+// }
+
+// void range_selection_menu() {
+//     printf("\n--- Range Selection ---\n");
+//     printf("1. 4 meters\n");
+//     printf("2. 8 meters\n");
+//     printf("3. 20 meters\n");
+//     printf("Enter range choice: ");
+// }
+
+// int is_config_changed(RadarMode new_mode, RadarRange new_range,
+//                       //float new_target_ranges[], float new_target_angles[],float new_target_ele_angles[], 
+// 					  int new_num_targets) {
+//     if (new_mode != config.mode || new_range != config.range || new_num_targets != SP_NUM_TARGETS)
+//         return 1;    
+//     return 0; 
+// }
+
+
+// // initializing with default values from spGlobal 
+
+// RadarMode new_mode;
+// RadarRange new_range;
+// float new_target_ranges[MAX_TARGETS];
+// float new_target_angles[MAX_TARGETS];
+// float new_target_ele_angles[MAX_TARGETS];
+
+// int new_num_targets;
+
+
+// static int read_line_with_timeout(char *buf, size_t n, int timeout_ms) {
+//     struct pollfd p = { .fd = STDIN_FILENO, .events = POLLIN };
+//     int r = poll(&p, 1, timeout_ms);
+//     if (r <= 0) return r;           // 0=timeout, -1=error (EINTR etc.)
+//     if (!(p.revents & POLLIN)) return 0;
+//     if (!fgets(buf, (int)n, stdin)) return -1;
+//     return 1;
+// }
+
+// static int read_int_menu(int *out) {
+//     char line[64];
+//     while (!SP_TERMINATE_FLAG) {
+//         int r = read_line_with_timeout(line, sizeof(line), 250); // 250ms tick
+//         if (r == 0) continue;   // timeout -> check SP_TERMINATE_FLAG and loop
+//         if (r < 0) { clearerr(stdin); continue; } // interrupted -> try again
+//         char *end = NULL;
+//         long v = strtol(line, &end, 10);
+//         if (end && (*end == '\n' || *end == '\0')) { *out = (int)v; return 1; }
+//         printf("Invalid input. Please try again: ");
+//         fflush(stdout);
+//     }
+//     return 0; // terminating
+// }
+
+// static int read_float_menu(float *out) {
+//     char line[64];
+//     while (!SP_TERMINATE_FLAG) {
+//         int r = read_line_with_timeout(line, sizeof(line), 250);
+//         if (r == 0) continue;
+//         if (r < 0) { clearerr(stdin); continue; }
+//         char *end = NULL;
+//         float v = strtof(line, &end);
+//         if (end && (*end == '\n' || *end == '\0')) { *out = v; return 1; }
+//         printf("Invalid number. Please try again: ");
+//         fflush(stdout);
+//     }
+//     return 0;
+// }
+
+// static int read_yn_menu(char *out) {
+//     char line[64];
+//     while (!SP_TERMINATE_FLAG) {
+//         int r = read_line_with_timeout(line, sizeof(line), 250);
+//         if (r == 0) continue;
+//         if (r < 0) { clearerr(stdin); continue; }
+//         if (line[0] == '\n' || line[0] == '\0') { 
+//             printf("Please type y or n: "); fflush(stdout); 
+//             continue; 
+//         }
+//         char c = (char)tolower((unsigned char)line[0]);
+//         if (c == 'y' || c == 'n') { *out = c; return 1; }
+//         printf("Please type y or n: ");
+//         fflush(stdout);
+//     }
+//     return 0;
+// }
+
+// // To handle Ctrl+C or crash
+// void signal_handler(int sig) {
+// 	(void) sig;
+// 	SP_TERMINATE_FLAG = 1;
+// 	request_shutdown();
+//     return;
+// }
+
+// static void install_sigint_handler(void) {
+//     struct sigaction sa;
+//     memset(&sa, 0, sizeof(sa));
+//     sa.sa_handler = signal_handler;
+//     sigemptyset(&sa.sa_mask);
+//     sa.sa_flags = 0;        // <-- NOT SA_RESTART
+//     sigaction(SIGINT,  &sa, NULL);
+//     sigaction(SIGTERM, &sa, NULL);
+// }
+
+// static void request_shutdown(void) {
+//     SP_TERMINATE_FLAG = 1;
+//     // wake anyone blocked
+//     sem_post(&shared_rx_buffer.sem_data_ready);
+//     sem_post(&render_buffer.sem_image_ready);
+//     sem_post(&sem_start_Rx);
+//     sem_post(&sem_Rx_next);
+// 	return;
+// }
+
+// /* 
+// // -------- Deduplicate repeated error lines --------
+// static char g_last_err_line[256] = {0};
+// #define MAIN_LOG_ERROR_ONCE(fmt, ...) do { \
+//     char _buf[256]; \
+//     snprintf(_buf, sizeof(_buf), fmt, ##__VA_ARGS__); \
+//     if (strcmp(g_last_err_line, _buf) != 0) { \
+//         strncpy(g_last_err_line, _buf, sizeof(g_last_err_line)-1); \
+//         g_last_err_line[sizeof(g_last_err_line)-1] = '\0'; \
+//         fprintf(stderr, "[MAIN_ERR] %s\n", _buf); \
+//     } \
+// } while(0) */
+	
+// RadarMode last_mode = MODE_STANDBY;
+
+// int main(void) {
+// 	if (init_error_log("/home/orin/codes/SAR2D/RC_Ver2/logs/error.log") !=0) {
+// 		fprintf(stderr, "error in init_error_log\n");
+// 	}
+// 	else{
+// 		write_error_log("Error Log :\n");
+// 		fflush(error_log_fp);
+// 	}
+// 	uint16_t main_rc_status = MAIN_SUCCESS;
+// 	signal(SIGINT, signal_handler);
+// 	signal(SIGTERM, signal_handler);
+// 	install_sigint_handler();	
+// 	/*===================
+// 	 * INITIALIZATION
+// 	 *===================*/
+// 	if(init_globals() != RCP_SUCCESS) return MAIN_ERR_CONFIG_INIT; 
+// 	if(mainRCPInitialize() != RCP_SUCCESS) return MAIN_ERR_CONFIG_INIT; 	
+	
+// 	//*********************//
+// 	pthread_mutex_lock(&config_mutex);
+// 	new_mode = config.mode;
+// 	new_range = config.range;
+// 	new_num_targets = SP_NUM_TARGETS;
+// 	memcpy(new_target_ranges, SP_TARGET_RANGES, sizeof(new_target_ranges));
+// 	memcpy(new_target_angles, SP_TARGET_ANGLES, sizeof(new_target_angles));	
+// 	memcpy(new_target_ele_angles, SP_TARGET_ELE_ANGLES, sizeof(new_target_ele_angles));	
+// 	pthread_mutex_unlock(&config_mutex);
+
+// 	int subchoice;
+//     int running = 1;
+	
+// 	// THREADS ASSIGNMENT TO CORES :
+// 	// CORE 0 : MAIN, CORE 1 : IMAGE OVERLAYS & DISPLAY , CORE 2: WIFI COMMAND & STREAMING, CORE 3: DATA LOG, PLAYBACK & READBACK , CORE 4 : SP, CORE 5 : PCIe Data
+	
+// 	pthread_t core1_thread, core4_thread, core5_thread;
+	
+// 	if (pthread_create(&core1_thread, NULL, Display_Render_Task, NULL) != 0) {
+// 		MAIN_PRINT_DBG_MSG("Failed to create Display thread\n");
+// 		main_rc_status = MAIN_ERR_THREAD_CORE1;
+// 	}
+	
+// 	if (pthread_create(&core4_thread, NULL, spCore_Task, NULL) != 0) {
+// 		MAIN_PRINT_DBG_MSG("Failed to create SP thread\n");
+// 		main_rc_status = MAIN_ERR_THREAD_CORE4;
+// 	}
+	
+// 	if (pthread_create(&core5_thread, NULL,PCIe_DataRx_Task, NULL) != 0) {
+//     MAIN_PRINT_DBG_MSG("Failed to create PCIe Rx thread\n");
+//     main_rc_status = MAIN_ERR_THREAD_CORE5;
+// 	}
+
+// 	cpu_set_t main_cpuset, cpuset_core1, cpuset_core4, cpuset_core5;
+	
+// 	CPU_ZERO(&main_cpuset); CPU_ZERO(&cpuset_core1); CPU_ZERO(&cpuset_core4); CPU_ZERO(&cpuset_core5);
+// 	CPU_SET(0, &main_cpuset); CPU_SET(1, &cpuset_core1); CPU_SET(4, &cpuset_core4); CPU_SET(5, &cpuset_core5);
+	
+// 	int s = pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &main_cpuset); 
+// 	if (s != 0){
+// 		perror("pthread_setaffinity_np for main thread failed");
+// 	}
+// 	else{
+// 		printf("Pinned Main thread to Core 0 \n");
+// 	}
+    
+// 	s = pthread_setaffinity_np(core1_thread, sizeof(cpu_set_t), &cpuset_core1);
+// 	if (s != 0){
+// 		perror("pthread_setaffinity_np for core 1 thread failed");
+// 	}
+// 	else {
+// 		printf("Core1_Processor pinned to Core 1 \n");
+// 	}
+	
+	
+// 	s = pthread_setaffinity_np(core4_thread, sizeof(cpu_set_t), &cpuset_core4);
+// 	if (s != 0){
+// 		perror("pthread_setaffinity_np for Core4 thread failed");
+// 	}
+// 	else{
+// 		printf("Core4_Main pinned to Core 4 \n");
+// 	}
+	
+// 	s = pthread_setaffinity_np(core5_thread, sizeof(cpu_set_t), &cpuset_core5);
+// 	if (s != 0){
+// 		perror("pthread_setaffinity_np for core 5 thread failed");
+// 	}
+// 	else {
+// 		printf("Core5_Main pinned to Core 5 \n");
+// 	}
+	
+	
+// 	// At power on :DON'T INITIATE DATA RECEPTION. START StandbyMode as default
+    
+// 	while (running) {
+// 		mode_selection_menu(); 
+//         int ok = read_int_menu(&subchoice);
+// 		if (!ok) goto CLEANUP; // terminate requested
+// 		//SAFE_SCANF("%d", &subchoice);
+// 		pthread_mutex_lock(&config_mutex);
+		
+// 		switch (subchoice) {
+// 			case 0:
+// 				printf("Exiting the Radar Controller.\n");
+// 				running = 0;
+// 				request_shutdown();
+// 				pthread_mutex_unlock(&config_mutex);
+// 				goto CLEANUP;
+// 			case 1: new_mode = MODE_NORMAL; printf("Normal Mode selected.\n"); break;
+// 			case 2: new_mode = MODE_TRACKING; printf("Tracking Mode selected.\n"); break;
+// 			case 3: new_mode = MODE_DOPPLER; printf("Doppler Mode selected.\n"); break;
+// 			case 4: new_mode = MODE_STANDBY; printf("Standby Mode is selected.\n"); break;
+// 			default: new_mode = MODE_STANDBY; printf("Default mode : MODE_STANDBY \n"); break;
+// 		}
+		
+// 		if (new_mode != MODE_STANDBY) {
+// 			char R_Sel;
+// 			printf("Do you want to change Range? (y/n): ");
+// 			ok = read_yn_menu(&R_Sel);
+// 			if (!ok) goto CLEANUP; 
+// 			//SAFE_SCANF(" %c", &R_Sel);
+// 			if (R_Sel == 'y' || R_Sel == 'Y') {
+// 				range_selection_menu();
+// 				ok = read_int_menu(&subchoice);
+// 				if (!ok) goto CLEANUP; 
+// 				//SAFE_SCANF("%d", &subchoice);
+// 				switch (subchoice) {
+// 					case 1:
+// 						new_range = RANGE_4M;
+// 						printf("4 m range selected.\n");
+// 						break;
+// 					case 2:
+// 						new_range = RANGE_8M;
+// 						printf("8 m range selected.\n");
+// 						break;
+// 					case 3:
+// 						new_range = RANGE_20M;
+// 						printf("20 m range selected.\n");
+// 						break;
+// 					default:
+// 						printf("Invalid choice. Keeping previous range: %d m\n", new_range == RANGE_4M ? 4 : new_range == RANGE_20M ? 20 : 8);
+// 						break;
+// 				}
+// 			}else {
+// 				new_range = config.range; // retain existing
+// 				printf("Keeping previous range setting: %d m\n", new_range == RANGE_4M ? 4 : new_range == RANGE_20M ? 20 : 8);
+// 			}
+			
+// 			char Tgt_Sel;
+// 			printf("Do you want to change Target values? (y/n): ");
+// 			ok = read_yn_menu(&Tgt_Sel);
+// 			if (!ok) goto CLEANUP; 
+// 			//SAFE_SCANF(" %c", &Tgt_Sel);
+// 			if (Tgt_Sel == 'y' || Tgt_Sel == 'Y') {		
+// 				printf("Enter Target Parameters\n");
+// 				printf("No.of Tgt :");
+// 				ok = read_int_menu(&new_num_targets);
+// 				if (!ok) goto CLEANUP; 
+// 				//SAFE_SCANF("%d", &new_num_targets);
+// 				if (new_num_targets >= 1 && new_num_targets <= MAX_TARGETS){				
+// 					for (int k = 0; k< new_num_targets; ++k){
+// 						printf("Tgt[%d] Range (m): \n", k);
+// 						ok = read_float_menu(&new_target_ranges[k]);
+// 						if (!ok) goto CLEANUP;
+// 						//SAFE_SCANF("%f",&new_target_ranges[k]);
+// 						printf("Target[%d] Angle (deg):\n", k);
+// 						ok = read_float_menu(&new_target_angles[k]);
+// 						if (!ok) goto CLEANUP;
+// 						//SAFE_SCANF("%f",&new_target_angles[k]);
+// 						printf("Tgt[%d] Elevation (deg):\n", k);
+// 						ok = read_float_menu(&new_target_ele_angles[k]);
+// 						if (!ok) goto CLEANUP;
+// 						//SAFE_SCANF("%f", &new_target_ele_angles[k]);
+// 					}
+// 				}
+// 				else {
+// 					printf("Invalid number of targets. Must be between 1 and %d\n", MAX_TARGETS);
+// 					new_num_targets = SP_NUM_TARGETS;
+// 					memcpy(new_target_ranges, SP_TARGET_RANGES, sizeof(new_target_ranges));
+// 					memcpy(new_target_angles, SP_TARGET_ANGLES, sizeof(new_target_angles));
+// 					memcpy(new_target_ele_angles, SP_TARGET_ELE_ANGLES, sizeof(new_target_ele_angles));
+// 				}
+// 			}
+// 			else {
+//             memcpy(new_target_ranges, SP_TARGET_RANGES, sizeof(new_target_ranges));
+//             memcpy(new_target_angles, SP_TARGET_ANGLES, sizeof(new_target_angles));
+// 			memcpy(new_target_ele_angles, SP_TARGET_ELE_ANGLES, sizeof(new_target_ele_angles));
+//             new_num_targets = SP_NUM_TARGETS;
+// 			}
+			
+// 			int config_changed = is_config_changed(new_mode, new_range,  new_num_targets); // new_target_ranges, new_target_angles,new_target_ele_angles
+			
+// 			if (config_changed) {
+// 				config.mode = new_mode;
+// 				config.range = new_range;
+// 				SP_NUM_TARGETS = new_num_targets;
+// 				memcpy(SP_TARGET_RANGES, new_target_ranges, sizeof(SP_TARGET_RANGES));
+// 				memcpy(SP_TARGET_ANGLES, new_target_angles, sizeof(SP_TARGET_ANGLES));
+// 				memcpy(SP_TARGET_ELE_ANGLES, new_target_ele_angles, sizeof(new_target_ele_angles));
+// 				config.updated = 1; // UPDATED ONLY WHEN THERE IS CHANGE FROM PREVIOUS WORKING MODE
+// 				MAIN_PRINT_DBG_MSG("MAIN_RC Configuration is updated.\n");
+// 			}
+// 			pthread_mutex_unlock(&config_mutex);
+			
+// 			// sem_start_Rx is only posted once when coming out of standby
+// 			if (config_changed && new_mode != last_mode && last_mode == MODE_STANDBY) {
+// 				sem_post(&sem_start_Rx);
+// 			}
+// 			last_mode = new_mode;
+// 		}
+	
+// 		else {
+// 				config.mode = new_mode; // ie., continuing in standby mode
+// 				config.updated = 1; // config.updated flag acts as a handshake between the Main_RC and SP thread. If not set to 1 for standby mode too then core4 might continue running the previous mode
+// 				pthread_mutex_unlock(&config_mutex);
+// 		} 
+// 	}
+// 	CLEANUP :
+// 		MAIN_PRINT_DBG_MSG("Exiting Radar Controller....\n");
+// 		signal(SIGINT, SIG_IGN);
+// 		signal(SIGTERM, SIG_IGN);
+// 		// Join worker threads
+// 		printf("[RC] Joining Core1...\n");
+// 		pthread_join(core1_thread, NULL);
+// 		printf("[RC] Joined Core1.\n");
+
+// 		printf("[RC] Joining Core4...\n");
+// 		pthread_join(core4_thread, NULL);
+// 		printf("[RC] Joined Core4.\n");
+
+// 		printf("[RC] Joining Core5...\n");
+// 		pthread_join(core5_thread, NULL);
+// 		printf("[RC] Joined Core5.\n");
+		
+// 		// Cleanup globals
+// 		destroy_globals();
+// 		printf("destroyed globals.\n");
+		
+// 		mainRCPDeinitialize();// in mainCore.c file
+// 		printf("mainRCPDeinitialize.\n");
+		
+// 		close_error_log();
+
+// 		printf("[RC] Shutdown complete.\n");
+	
+// 		return (int)main_rc_status;
+// }
+

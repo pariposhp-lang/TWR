@@ -1,0 +1,122 @@
+#include <cstdio>
+#include <vector>
+#include <cuda_runtime.h>
+
+#include "spDefines.h"
+#include "spTypedef.h"
+#include "spGlobals.h"           // antennaConfig, SP_TARGET_* arrays
+#include "target_synthesizer.h"  // synthesize_targets(...), RadarMode
+
+static inline size_t idx3(int tx,int rx,int k,int NRX,int NF){
+    return (size_t(tx)*NRX + rx)*NF + k;  // k-fastest, then rx, then tx
+}
+
+static void print_targets_polar(const char* tag,
+                                int n, const float* R, const float* AZ, const float* EL) {
+    printf("%s\n", tag);
+    for (int i = 0; i < n; ++i) {
+        printf("  tgt[%d]: range=%.3f m  az=%.2f°  el=%.2f°\n", i, R[i], AZ[i], EL[i]);
+    }
+}
+
+static void print_targets_cartesian(const char* tag,
+                                    int n, const float* R, const float* AZ, const float* EL) {
+    printf("%s\n", tag);
+    for (int i = 0; i < n; ++i) {
+        const float az  = AZ[i] * (float)M_PI / 180.0f;
+        const float el  = EL[i] * (float)M_PI / 180.0f;
+        const float x = R[i] * cosf(az) * cosf(el);
+        const float y = R[i] * sinf(az) * cosf(el);
+        const float z = R[i] * sinf(el);
+        printf("  tgt[%d] (x,y,z) = (%.3f, %.3f, %.3f) m\n", i, x, y, z);
+    }
+}
+
+int main() {
+    const int NTX = antennaConfig.numTx;
+    const int NRX = antennaConfig.numRx;
+    const int NF  = SP_FREQ_STEP_COUNT;
+    const size_t N = (size_t)NTX * NRX * NF;
+
+    std::vector<float2> IQ(N);
+
+	printf("AntennaConfig: numTx=%d numRx=%d\n", antennaConfig.numTx, antennaConfig.numRx);
+	for (int t=0; t<antennaConfig.numTx; ++t)
+		printf("  Tx[%d]=(%.3f, %.3f, %.3f)\n", t, antennaConfig.tx[t].x, antennaConfig.tx[t].y, antennaConfig.tx[t].z);
+	for (int r=0; r<antennaConfig.numRx; ++r)
+		printf("  Rx[%d]=(%.3f, %.3f, %.3f)\n", r, antennaConfig.rx[r].x, antennaConfig.rx[r].y, antennaConfig.rx[r].z);
+	init_globals();
+// NORMAL MODE :
+    // use default targets defined in spGlobals.c
+	
+	print_targets_polar("Normal Mode - default target values (polar)", 
+                    SP_NUM_TARGETS, SP_TARGET_RANGES, SP_TARGET_ANGLES, SP_TARGET_ELE_ANGLES);
+	print_targets_cartesian("Normal Mode - default target values (cartesian)", 
+							SP_NUM_TARGETS, SP_TARGET_RANGES, SP_TARGET_ANGLES, SP_TARGET_ELE_ANGLES);
+						
+    uint16_t rc = synthesize_targets(IQ.data(), SP_NUM_TARGETS, SP_TARGET_RANGES, SP_TARGET_ANGLES, SP_TARGET_ELE_ANGLES,/*frame_idx=*/0, MODE_NORMAL);
+    if (rc != SP_SUCCESS) {
+        std::printf("synthesize_targets failed: %u\n", rc);
+        return 1;
+    }
+	
+	
+    int tx=0;
+    /*
+	int ks[5] = {0, NF/4, NF/2, (3*NF)/4, NF-1};
+    for (int i=0;i<5;i++) {
+        int k = ks[i];
+        float2 s = IQ[idx3(tx,rx,k,NRX,NF)];
+        std::printf("[tx=%d rx=%d k=%d] re=%.6g im=%.6g |mag|=%.6g\n",
+                    tx, rx, k, s.x, s.y, hypot(s.x, s.y));
+    }
+	*/
+	printf("IQ @ mid-tone for default targets\n");
+	for (int rx=0; rx<NRX; ++rx) {
+	  int k = NF/2;  // mid tone
+	  auto s = IQ[idx3(tx,rx,k,NRX,NF)];
+	  printf("[tx=%d rx=%d k=%d] re=%g im=%g |mag|=%g \n", tx, rx, k, s.x, s.y, hypot(s.x, s.y));
+	}
+	
+// NORMAL MODE: FOR TARGET INPUT
+	/*int TGT_IN = 2 ;
+	float range_m[TGT_IN]   = {3.5f,0.0f};  
+    float az_deg[TGT_IN]    = {-10.0f,0.0f};   
+    float el_deg[TGT_IN]    = {0.0f,0.0f}; */  
+	
+	int TGT_IN = 1 ;
+	float range_m[TGT_IN]   = {3.5f};  
+    float az_deg[TGT_IN]    = {-10.0f};   
+    float el_deg[TGT_IN]    = {0.0f}; 
+	
+	print_targets_polar("Normal Mode - single target (polar)", TGT_IN, range_m, az_deg, el_deg);
+	print_targets_cartesian("Normal Mode - single target (cartesian)", TGT_IN, range_m, az_deg, el_deg);
+
+	rc = synthesize_targets(IQ.data(), TGT_IN, range_m, az_deg, el_deg,/*frame_idx=*/0, MODE_NORMAL);
+    if (rc != SP_SUCCESS) {
+        std::printf("synthesize_targets failed - Normal Mode single target: %u\n", rc);
+        return 1;
+    }
+	printf("IQ @ mid-tone for single target\n");
+	for (int rx=0; rx < NRX; ++rx) {
+	  int k = NF/2;  // mid tone
+	  auto s = IQ[idx3(tx,rx,k,NRX,NF)];
+	  printf("[tx=%d rx=%d k=%d] re=%g im=%g |mag|=%g \n", tx, rx, k, s.x, s.y, hypot(s.x, s.y));
+	}
+	
+// DOPPLER MODE :
+	
+	printf("Doppler Mode testing\n");
+	
+	for (int f=0; f<8; ++f) {
+		rc = synthesize_targets(IQ.data(), SP_NUM_TARGETS, SP_TARGET_RANGES, SP_TARGET_ANGLES, SP_TARGET_ELE_ANGLES, f, MODE_DOPPLER);
+		if (rc != SP_SUCCESS) {
+			std::printf("synthesize_targets failed for Doppler Mode: %u\n", rc);
+			return 1;
+		}
+		auto s = IQ[((size_t)0*NRX + 0)*NF + (NF/2)];
+		printf("[frame=%d] re=%g im=%g\n", f, s.x, s.y);
+	}
+	destroy_globals();
+    return 0;
+}
